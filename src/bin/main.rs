@@ -2,7 +2,7 @@
 #![no_main]
 
 use esp_backtrace as _;
-use esp_hal::{self as eh, gpio::Flex, system::{CpuControl, Stack}, time::Duration};
+use esp_hal::{self as eh, delay, gpio::Flex, system::{CpuControl, Stack}, time::Duration};
 use eh::{
     clock::CpuClock,
     delay::Delay,
@@ -102,7 +102,28 @@ fn main() -> ! {
     // dengan method .with_cpu_clock(CpuClock::opsi(bisa _80Mhz/160Mhz/240Mhz))
     // setelahnya fungsi Config::default() akan mengembalikan Struct Config dimana belum otomatis menjalankan konfigurasinya
     // Untuk menjalankan Konfigurasinya kita perlu menjalankan fungsi init(Config) dan akan mengembalikan peripherals
-    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::_240MHz);
+    let mut config: esp_hal::Config = esp_hal::Config::default();
+
+    // ======================================================================================================================================== 
+
+    // Clock Management 
+    // Di esp-hal kita bisa mengatur konfigurasi clock (mhz) dari esp 32 sesuai yang kita mau 
+    // Clock diatur di dalam struct Config
+    // Kita bisa menggunakan method with_cpu_clock dari struct Config untuk mengatur Clock nya 
+    // Kita bisa menggunakan enums CpuClock dimana di dalam enum CpuClock akan ada 3 nilai opsi yang diberikan 
+    // _80MHz -> untuk menyeting bahwa clock cpu akan berada di angka 80MHz
+    // _160MHz -> untuk menyeting bahwa clock cpu akan berada di angka 160MHz
+    //_240MHz -> untuk menyeting bahwa clock cpu akan berada di angka 240MHz
+    // Kita hanya boleh melakukan perubahan maksimal sejauh sampai sebelum melakukan looping
+    // Kita tidak diperbolehkan mengubah clock saat sudah masuk program loop
+    // Alasan:
+    // Banyak hal dihitung dari clock saat dibuat. Baud rate UART, kecepatan I2C, dan pembagi timer dihitung dari frekuensi clock saat driver dibuat. Kalau clock berubah di bawahnya, semua itu melenceng diam-diam.
+    // Dua core jalan bersamaan. Mengganti clock CPU berarti dua core ikut berubah di tengah instruksi, dan PLL butuh waktu untuk stabil.
+    // Clocks disimpan sekali. Library menyimpan konfigurasi aktif sebagai nilai tetap di init, jadi kode lain bisa mengandalkannya tanpa takut berubah
+
+    config = config.with_cpu_clock(CpuClock::_80MHz);
+
+    // ================================================================================================================================================================================================
 
     // Peripherals
     // Di esp32 Peripherals bertidak sebagai
@@ -112,7 +133,6 @@ fn main() -> ! {
     let peripherals: eh::peripherals::Peripherals = esp_hal::init(config);
 
 
-    
     // Setup Layar OLED
     // tidak menjadi topik inti kita, karna kita akan fokus memahami dulu ekosistem mikrokontroller esp32 dahulu
 
@@ -126,6 +146,9 @@ fn main() -> ! {
 
     layar.init().unwrap();
 
+    let text_style = MonoTextStyleBuilder::new().font(&FONT_6X10).text_color(BinaryColor::On).build();
+
+    // ===============================================================================================================================================
 
     // Peripherals.GPIO
     // kita pasti tahu bahwa mikrokontroller memiliki pin pin yang tersebar di dalam nya
@@ -177,11 +200,113 @@ fn main() -> ! {
     // GPIO10 → D3 flash
     // GPIO11 → CMD flash
 
-    // Jenis pin di esp hal terbagi menjadi 3, yakni
+    // Status Pin:
+    // Jenis status pin di esp hal terbagi menjadi 3, yakni
     // Input : pin khusus baca (menerima tegangan)
     // Output: pin khusus tulis, push-pull (mengubah ubah tegangan)
     // Flex: gabungan dari keduanya baca&tulis (membaca dan mengubah ubah tegangan)
     // Pada dasarnya pin itu berstatus hanya Low(tak ada tegangan) High (ada tegangan)
+    
+    // Output
+    // Output adalah struct di esp_hal untuk menjadikan pin GPIO sebagai pengeluar tegangan (mengubah-ubah tegangan)
+    // Jenis outputnya push-pull: pin aktif mendorong ke HIGH (3.3V) dan menarik ke LOW (0V)
+    // Output memiliki 3 parameter pada fungsi new:
+    // 1. pin           -> pin yang dituju, contoh peripherals.GPIO4
+    //                     tipenya impl OutputPin, jadi hanya pin yang mampu jadi output yang diterima compiler
+    //                     (pin input-only seperti GPIO34-39 ditolak saat compile, bukan gagal diam-diam saat runtime)
+    // 2. initial_level -> level pin saat pertama kali jadi output: Level::Low (0V) atau Level::High (3.3V)
+    //                     penting supaya pin tidak sempat "berkedip" ke level yang tidak diinginkan saat dibuat
+    // 3. config        -> OutputConfig: mengatur drive mode (push-pull atau open-drain),
+    //                     kekuatan drive (seberapa kuat pin mendorong arus), dan arah pull
+    //                     OutputConfig::default() cukup untuk LED dan transistor
+    //
+    //     impl<'d> Output<'d>
+    //         pub fn new(
+    //             pin: impl OutputPin + 'd,
+    //             initial_level: Level,
+    //             config: OutputConfig,
+    //         ) -> Self
+    //
+    // Method yang sering dipakai
+    // set_high() / set_low()   -> beri 3.3V / 0V
+    // set_level(Level)         -> sama, tapi levelnya dioper sebagai nilai
+    // toggle()                 -> balik level (HIGH jadi LOW, LOW jadi HIGH)
+    // is_set_high() / is_set_low() / output_level()   -> membaca kembali nilai yang TERAKHIR DITULIS, bukan mengukur tegangan fisik di pin
+    // apply_config(&config)    -> mengganti konfigurasi belakangan, misalnya ke open-drain
+    //
+    // Catatan
+    // 1. Arus pin ESP32 kecil, cukup untuk LED (pakai resistor) atau menggerakkan transistor/MOSFET
+    //    Jangan langsung ke motor atau relay, pakai transistor/MOSFET/modul relay
+    // 2. Pin dipegang satu Output pada satu waktu (ownership), pin yang sama tidak bisa jadi Output dan Input sekaligus
+    // 3. Output<'d> juga mengimplementasikan trait OutputPin dari embedded-hal, jadi driver pihak ketiga bisa memakainya
+
+    // Input
+    // Input adalah struct di esp_hal untuk menjadikan pin GPIO sebagai pembaca tegangan
+    // Input membaca tegangan pin lalu mengubahnya jadi nilai logika Level (High atau Low)
+    // Input memiliki 2 parameter pada fungsi new (tidak ada initial_level karena pin ini tidak mengeluarkan tegangan):
+    // 1. pin    -> pin yang dituju, tipenya impl InputPin
+    // 2. config -> InputConfig: terutama arah pull (Pull::Up, Pull::Down, atau Pull::None)
+    //
+    //     impl<'d> Input<'d>
+    //         pub fn new(
+    //             pin: impl InputPin + 'd,
+    //             config: InputConfig,
+    //         ) -> Self
+    //
+    // Pull (resistor internal)
+    // Pull::Up   : pin ditarik ke HIGH saat tidak ada sinyal, cocok untuk tombol ke GND (ditekan = LOW)
+    // Pull::Down : pin ditarik ke LOW saat tidak ada sinyal, cocok untuk tombol ke 3.3V (ditekan = HIGH)
+    // Pull::None : tanpa pull, pin bisa mengambang (floating) dan membaca nilai acak kalau tidak ada yang menggerakkannya
+    // Pin input-only (GPIO34-39) tidak punya pull internal, pakai resistor eksternal kalau butuh
+    //
+    // Method yang sering dipakai
+    // is_high() / is_low() / level()  -> membaca level pin sekarang (polling)
+    // apply_config(&config)           -> mengganti konfigurasi belakangan
+    //
+    // Method interrupt (butuh feature unstable di Cargo.toml)
+    // listen(Event::...)    -> aktifkan interrupt untuk pin ini, handler diset lewat Io::set_interrupt_handler
+    // unlisten()            -> matikan interrupt untuk pin ini
+    // is_interrupt_set()    -> apakah pin ini yang memicu interrupt (dipakai di ISR)
+    // clear_interrupt()     -> bersihkan penanda interrupt (WAJIB di ISR)
+    // wait_for_*().await    -> menunggu event dengan async (untuk Embassy, bukan super-loop)
+    //
+    // Catatan
+    // 1. Semua pin GPIO berbagi SATU handler interrupt, jadi di handler cek is_interrupt_set() per pin
+    // 2. Event level (LowLevel/HighLevel) terus memicu selama level bertahan, handler wajib unlisten atau program terjebak loop
+    // 3. Memanggil listen lagi pada pin yang sama menimpa listen sebelumnya
+
+    // Flex
+    // Flex adalah pin fleksibel: bisa jadi input, output, atau keduanya sekaligus
+    // Berstatus unstable, butuh feature unstable di esp-hal
+    // Flex memiliki 1 parameter pada fungsi new:
+    // 1. pin -> pin yang dituju, tipenya impl Pin
+    // Flex::new TIDAK mengubah mode apa pun: pin belum jadi input maupun output sampai kita menyalakannya sendiri
+    //
+    //     impl<'d> Flex<'d>
+    //         pub fn new(pin: impl Pin + 'd) -> Self
+    //
+    // Input stage dan output stage punya status enable yang terpisah
+    // set_output_enable(true/false)   -> nyalakan/matikan driver output
+    // set_input_enable(true/false)    -> nyalakan/matikan buffer input
+    // Menyalakan satu sisi tidak mengubah sisi lain, dan mematikan sisi tidak melupakan konfigurasinya
+    // Mematikan output tidak mengubah level yang terakhir di-set, hanya melepas driver-nya
+    //
+    // Konfigurasi
+    // apply_input_config(&InputConfig)    -> atur input, TAPI tidak menyalakan input buffer
+    // apply_output_config(&OutputConfig)  -> atur output, TAPI tidak menyalakan driver output
+    // Arah pull dipakai bersama oleh input dan output (satu pull untuk dua sisi)
+    //
+    // Cara pakai yang benar untuk output
+    // 1. set_high()/set_low()/set_level() lebih dulu untuk menentukan level awal
+    // 2. baru set_output_enable(true), supaya level awalnya sudah benar saat driver aktif
+    //
+    // Method lain: is_high(), is_low(), level(), is_set_high(), is_set_low(), listen(), is_interrupt_set()
+    //
+    // Kapan dipakai
+    // Protokol satu kabel yang arahnya berganti di tengah komunikasi (contoh DHT11):
+    // ESP menarik pin ke LOW sebagai sinyal mulai (output), lalu melepasnya dan membaca balasan sensor di kabel yang sama (input)
+    // Pada kode ini: Flex::new(peripherals.GPIO25) di core 1 untuk pin sensor
+    // Kalau arah pin tidak pernah berubah, pakai Output atau Input saja, lebih sederhana dan lebih sulit salah
 
     let mut pins: [Output; 5] = [
         Output::new(peripherals.GPIO4, Level::Low, OutputConfig::default()), 
@@ -190,6 +315,7 @@ fn main() -> ! {
         Output::new(peripherals.GPIO14, Level::Low, OutputConfig::default()), 
         Output::new(peripherals.GPIO16, Level::Low, OutputConfig::default())];
 
+    // ====================================================================================================
 
     // Management Memory
     // Berbeda dengan development program di komputer dimana memory dan rom tersedia sangat banyak
@@ -207,17 +333,96 @@ fn main() -> ! {
     //    bisa menimpa data di alamat memori sebelahnya dan bikin program nge-hang atau 
     //    bahkan celah keamanan.
     
-    // Kita akan mengaloksikan heap sebesar ±98 KB
+    // heap_allocator!
+    // Macro dari crate esp_alloc yang menyiapkan heap supaya Box, Vec, dan String bisa dipakai di no_std
+    // Tanpa heap yang terdaftar, setiap alokasi dinamis akan gagal karena belum ada memori yang bisa dibagikan
+    //
+    // Yang dikerjakan macro ini, berurutan:
+    // 1. Membuat array statis sebesar `size` byte (static mut HEAP: MaybeUninit<[u8; size]>), belum diisi apa pun
+    //    Karena ukuran array harus diketahui saat compile, `size` HARUS konstanta (angka atau ekspresi konstan), bukan variabel
+    // 2. Atribut yang kita tulis di depannya (contoh #[esp_hal::ram(reclaimed)]) menentukan array itu ditaruh di region RAM yang mana
+    // 3. Mendaftarkan array itu sebagai satu region ke allocator global esp_alloc::HEAP, dengan label memori internal
+    //    esp_alloc::HEAP adalah #[global_allocator], yaitu yang dipanggil Rust tiap ada Box::new, Vec::push, String::from
+    //
+    // Karena macro ini mengembang jadi blok kode (bukan deklarasi), ia dipanggil DI DALAM fungsi
+    // Taruh di main, sesudah esp_hal::init dan sebelum alokasi pertama
+    //
+    // Bentuk penulisan
+    // heap_allocator!(size: N);
+    //   heap di RAM biasa, region yang sama dengan stack, jadi ikut mengurangi jatah stack
+    // heap_allocator!(#[esp_hal::ram(reclaimed)] size: N);
+    //   heap di RAM sisa bootloader yang sudah tidak terpakai, tidak mengurangi jatah stack (yang dipakai di sini)
+    // Boleh dipanggil lebih dari sekali: tiap panggilan menambah satu region ke heap yang sama
+    //   contoh: reclaimed 64 KB + biasa 36 KB (pola template resmi saat WiFi dipakai)
+    // Macro ini hanya untuk RAM internal chip, PSRAM eksternal didaftarkan lewat macro lain (psram_allocator!)
+    //
+    // Kalau heap penuh: alokasi gagal dan program panic (pesannya terlihat lewat esp_backtrace)
+    // Ukuran heap TETAP sejak compile, tidak tumbuh sendiri dan tidak bisa dinaikkan saat program berjalan
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 98768);
 
-    // Maka dari itu disarankan untuk 
-    // 1. Hindari membuat program reporting / agregasi yang berlebihan sampai sampai memakan memory besar
-    // 2. Membuat dan menggunakana deref manual (Gunakan best practice Box)
-    // 3. membuat fungsi rekursi
-    let delay = Delay::new();
+    // PENTING: hitung dulu sebelum menentukan ukuran heap, jangan asal angka
+    // Ukuran heap yang salah punya tiga akibat berbeda:
+    // 1. Terlalu kecil              -> alokasi gagal dan panic saat runtime, kadang baru muncul setelah lama jalan
+    // 2. Terlalu besar di RAM biasa -> memakan jatah stack, hasilnya stack overflow yang diam-diam (linker TIDAK memeriksa stack)
+    // 3. Terlalu besar di reclaimed -> linker menolak (region overflowed), region ini punya batas maksimum tetap
+    //    angka 98768 berasal dari template esp-generate untuk ESP32, jangan dinaikkan
+    //
+    // Langkah menghitung
+    // 1. Daftar semua data dinamis di program (Vec, Box, String dari alloc)
+    //    ukuran tiap item = jumlah elemen (capacity) x size_of::<tipe>()
+    //    contoh: Vec<f32> kapasitas 28 = 28 x 4 = 112 byte, Box<[u8; 4096]> = 4096 byte
+    // 2. Jumlahkan semuanya, lalu tambah ruang untuk overhead allocator dan fragmentasi
+    //    pakai margin 20-30% di atas kondisi TERBURUK (worst case), bukan rata-rata
+    // 3. Ukur kebutuhan nyata saat program berjalan di kondisi terberat
+    //    esp_alloc::HEAP.used() dan esp_alloc::HEAP.free() mengembalikan pemakaian sekarang dan sisanya
+    //    sesuaikan ukuran heap dengan hasil ukur, bukan dengan tebakan
+    // 4. Kalau heap ditaruh di RAM biasa (tanpa reclaimed), hitung juga sisa untuk stack
+    //    sisa stack core 0 = RAM data chip - (.data + .bss, lihat lewat cargo size) - heap
+    //    Stack<N> core 1 juga ikut masuk .bss, jadi ikut mengurangi sisa itu
+    //    sisa stack core 0 sebaiknya masih >= 24 KB
+    // 5. Setiap kali ukuran heap diubah atau ada fitur baru yang memakai heap, hitung dan ukur ulang
+    //
+    // Pada kode ini
+    // Belum ada Box/Vec/String dari alloc yang dipakai (teks OLED memakai heapless::String di stack,
+    // framebuffer ssd1306 ±1 KB juga di stack), jadi kebutuhan heap nyatanya mendekati 0
+    // 98768 di region reclaimed tidak mengurangi stack jadi aman, tapi itu angka template, bukan hasil hitungan
+    // Kalau nanti proyek memakai heap, jangan salin angka ini begitu saja, hitung ulang
 
-    let text_style = MonoTextStyleBuilder::new().font(&FONT_6X10).text_color(BinaryColor::On).build();
+    // ===========================================================================================================================
 
+        // Delay
+    // Delay adalah struct di esp_hal::delay untuk menunggu selama waktu tertentu (blocking)
+    // Bentuknya struct kosong tanpa state, tidak memegang pin atau peripheral
+    // Jadi Delay::new() murah, bisa di-copy, bisa dibuat di setiap core, dan methodnya memakai &self (tidak perlu mut)
+    //
+    // Cara kerja: busy-wait
+    // delay() mencatat waktu mulai dengan Instant::now(), lalu berputar dalam loop sampai waktu yang diminta habis
+    // Artinya CPU TIDAK tidur: core yang memanggilnya aktif penuh dan tidak mengerjakan hal lain selama menunggu
+    // Interrupt tetap jalan selama delay, karena loop-nya tidak mematikan interrupt
+    //
+    // Method
+    // delay(Duration)      -> dasar dari semua method, contoh delay.delay(Duration::from_millis(800))
+    // delay_millis(u32)    -> milidetik
+    // delay_micros(u32)    -> mikrodetik
+    // delay_nanos(u32)     -> nanodetik, tapi dibulatkan ke atas ke mikrodetik, resolusi nyata 1 us
+    //
+    // Sifat
+    // 1. "Setidaknya" selama waktu yang diminta, bukan tepat. Bisa telat kalau ada interrupt yang sedang jalan
+    // 2. Resolusi mikrodetik, jangan andalkan untuk timing di bawah beberapa mikrodetik
+    // 3. Berbasis Instant (waktu dinding), tidak bergantung clock CPU di esp-hal 1.x
+    //    versi lama (0.16) berbeda: butuh Delay::new(&clocks) dan menghitung dari frekuensi CPU
+    // 4. Hanya core yang memanggil yang berhenti, core lain tetap jalan
+    // 5. Mengimplementasikan trait DelayNs dari embedded-hal, bisa dioper ke crate driver (untuk itu deklarasi let mut delay)
+    //
+    // Jangan dipakai di
+    // 1. Dalam ISR (mencuri waktu main)
+    // 2. Dalam critical_section::with (interrupt tertahan)
+    // 3. Loop utama yang harus responsif (gunakan Instant dan jadwal non-blocking)
+    // 4. Proyek baterai (CPU tetap aktif penuh, gunakan sleep_light atau sleep_deep)
+    let delay = esp_hal::delay::Delay::new();
+
+    // =============================================================================================================
+  
     // Management Core CPU
     // Berbeda dengan di komputer dengan OS dimana cpu, thread dll, sudah diatur oleh OS, lagi lagi di embedded kita betul betul di bebaskan untuk melakukan management nya manual sendiri
     // Kita bisa menggunakan struct CpuControl untuk melakukan kontrol pada CPU
@@ -267,10 +472,11 @@ fn main() -> ! {
     // Makanya harus ditampung ke variabel bernama, contoh: let _guard = ...
 
     // Ini akan berjalan di core 1
+
     let _guard = cpu_control
     .start_app_core(unsafe {&mut *addr_of_mut!(APP_CORE_STACK)}, move || {
         let delay = Delay::new();
-        let mut pin_sensor = Flex::new(peripherals.GPIO25);
+        let pin_sensor = Flex::new(peripherals.GPIO25);
 
         delay.delay(Duration::from_millis(5000));
 
@@ -285,97 +491,97 @@ fn main() -> ! {
         }
     } ).unwrap();
 
+    // ====================================================================================================================
 
     // Management Interrupt
+
+    // 1. Apa itu interrupt
     // Selama ini program kita memakai polling: loop terus berputar dan mengecek "ada kejadian belum?"
     // Interrupt membalik cara itu: hardware yang "menyela" CPU saat kejadian terjadi (tombol ditekan, timer habis, data UART masuk)
-    // CPU berhenti sebentar dari kerjaan sekarang, lompat ke fungsi khusus (ISR / handler), lalu kembali persis ke tempat semula
-    // Keuntungannya respons cepat tanpa harus mengecek terus, dan CPU bebas mengerjakan hal lain di antaranya
+    // Analogi: polling = membuka pintu tiap beberapa detik untuk melihat ada tamu atau tidak, interrupt = memasang bel pintu
+    // CPU berhenti sebentar dari kerjaan sekarang, lompat ke fungsi khusus, lalu kembali persis ke tempat semula
+    // Fungsi khusus itu disebut ISR (Interrupt Service Routine), esp-hal menyebutnya handler, artinya sama
     // Kita tidak perlu menulis kode "kembali ke tempat semula", hardware dan esp-hal yang mengurus
+    // Keuntungannya respons cepat tanpa mengecek terus, dan main tetap bebas mengerjakan hal lain
+    // Contoh: main sedang sibuk flush OLED, tombol yang ditekan tetap tertangkap karena yang menangkapnya hardware
 
-    // Tiga pemain yang harus dikoordinasikan sendiri di bare-metal
-    // 1. main (core 0): jalan terus-menerus (super-loop)
-    // 2. ISR: jalan tiba-tiba, bisa menyela main di baris kode mana pun
-    // 3. Closure core 1: jalan paralel di core lain
-    // Masalah utamanya ada di nomor 2, ISR bisa memotong main di tengah operasi, maka data yang dibagi tidak boleh diakses sembarangan
+    // 2. Urutan kejadian saat interrupt terjadi
+    // 1) Sinyal di pin berubah (tombol ditekan), hardware GPIO menandai "pin ini memicu" pada sebuah status bit
+    // 2) Penanda itu diteruskan ke interrupt controller chip, yang meminta perhatian CPU
+    // 3) CPU menyelesaikan instruksi yang sedang berjalan, menyimpan posisi dan keadaannya, lalu lompat ke handler
+    // 4) Handler berjalan sampai selesai
+    // 5) CPU memulihkan keadaan dan melanjutkan main PERSIS dari titik tadi, main tidak tahu pernah disela
+    // Status bit di langkah 1 tetap menyala sampai kita membersihkannya sendiri (clear_interrupt), makanya clear itu wajib
 
-    // Alur interrupt di esp-hal
-    // 1. Tulis fungsi handler dengan atribut #[handler] (lihat gpio_isr di atas main)
-    // 2. Daftarkan ke sistem: Io::new(peripherals.IO_MUX) lalu io.set_interrupt_handler(gpio_isr)
-    // 3. Aktifkan sumbernya: tombol.listen(Event::FallingEdge)
-    // 4. Di dalam handler, WAJIB bersihkan penanda interrupt: tombol.clear_interrupt()
-    // Tanpa langkah 4 interrupt dianggap masih aktif, handler dipanggil berulang dan chip terlihat hang
+    // 3. Interrupt itu BERBAGI WAKTU, bukan PARALEL (konsep terpenting di bab ini)
+    // Satu core hanya menjalankan satu urutan instruksi pada satu waktu
+    // Jadi di core yang sama, main dan ISR TIDAK berjalan bersamaan, mereka bergantian memakai CPU yang sama:
+    //   - saat ISR jalan, main DIBEKUKAN di tempatnya (tidak maju satu instruksi pun)
+    //   - saat ISR selesai, main lanjut dari titik beku itu
+    //   - main tidak bisa menyela ISR, yang bisa menyela ISR hanya hardware (interrupt lain yang berprioritas lebih tinggi)
+    // Dari luar terlihat "seperti paralel" karena pergantiannya sangat cepat, tapi sebenarnya mereka antre di satu CPU
+    // Akibat langsung: waktu ISR adalah waktu yang DICURI dari main
+    //   ISR 50 mikrodetik = main telat 50 mikrodetik
+    //   ISR 20 milidetik  = OLED, loop, dan semua kerjaan main di core itu telat 20 milidetik
+    //
+    // Siapa yang bergantian dan siapa yang benar-benar paralel:
+    //   main (core 0) vs ISR (core 0)      -> BERGANTIAN. ISR menyela main kapan saja, di baris mana pun
+    //   ISR vs ISR (di core yang sama)     -> BERURUTAN. satu selesai dulu, kecuali yang berprioritas lebih tinggi menyela
+    //   core 0 vs core 1                   -> PARALEL SUNGGUHAN. dua CPU jalan di saat yang sama
+    //   ISR (core 0) vs closure (core 1)   -> PARALEL SUNGGUHAN, karena beda core
+    // Satu-satunya paralel sungguhan di ESP32 adalah antar dua core
+    // Menambah banyak ISR TIDAK menambah kecepatan, hanya menambah jumlah hal yang berebut waktu CPU yang sama
 
-    // Jenis event GPIO (kapan interrupt dipicu)
-    // Event::RisingEdge  : sinyal naik LOW -> HIGH
-    // Event::FallingEdge : sinyal turun HIGH -> LOW (cocok untuk tom`bol dengan pull-up, ditekan = LOW)
-    // Event::AnyEdge     : naik maupun turun, bisa dibedakan dengan membaca tombol.is_low() di handler
-    // Event::LowLevel    : selama sinyal LOW (hati-hati, terus memicu selama level bertahan)
-    // Event::HighLevel   : selama sinyal HIGH (sama, hati-hati)
-    // Edge (tepi) lebih aman dari level karena hanya memicu sekali per perubahan
+    // 4. Dua jenis bahaya saat berbagi data, penangkalnya berbeda tapi alat yang dipakai sama
+    // a) Disela (di core yang sama): ISR memotong main di tengah operasi "baca, ubah, tulis"
+    //    contoh: main membaca counter = 5, ISR menyela lalu mengubahnya jadi 7, main melanjutkan dan menulis 6, perubahan ISR hilang
+    // b) Paralel (beda core): dua core mengakses data yang sama di saat yang sama
+    // AtomicXxx dan critical_section aman untuk keduanya, maka pakai itu untuk semua data yang dibagi
+    // Variabel biasa (non-atomic) yang dibagi ISR dan main atau dua core = data race
 
-    // Aturan emas ISR
-    // 1. SINGKAT. Set flag atau tambah counter lalu keluar
-    // 2. Jangan flush OLED, jangan info!/println, jangan delay, jangan alokasi heap (Vec::push, Box::new, String)
-    // 3. Wajib clear interrupt
-    // 4. Kerjaan berat dilempar ke main lewat flag: ISR cuma bilang "ada kejadian", main yang mengerjakan
-    // Alasannya, selama ISR jalan, kerjaan main berhenti dan interrupt lain bisa tertahan
+    // 5. Interrupt tidak antre dan tidak dihitung
+    // Penanda interrupt hanya satu bit "ada kejadian atau tidak", BUKAN penghitung
+    // Kalau pin memicu lagi sebelum ISR sempat jalan (ISR sebelumnya lambat, atau interrupt tertahan di critical section),
+    // kejadian bisa menyatu jadi satu, jadi JUMLAH_TEKAN bisa lebih kecil dari jumlah tekanan sebenarnya
+    // Interrupt yang datang saat tertahan umumnya tidak hilang, ia tertunda (pending) dan jalan setelah penahannya selesai
+    // Detail persisnya bergantung hardware, cek manual chip. Pegangannya: ISR dan critical_section harus super singkat
 
-    // Berbagi data ISR dan main
-    // 1. AtomicBool / AtomicU32: untuk flag dan counter sederhana (TOMBOL_DITEKAN, JUMLAH_TEKAN)
-    //    swap(false) membaca sekaligus mereset flag dalam satu operasi, jadi tidak ada celah ISR menyelip lalu flag hilang
-    // 2. critical_section::with: mematikan interrupt sementara (dan mengunci core lain) selama blok berjalan
-    //    Dipakai untuk objek yang diakses ISR dan main, seperti Input pada static TOMBOL
-    // 3. Mutex<RefCell<Option<T>>>: pola standar objek hardware yang dipakai ISR
-    //    Mutex untuk akses aman, RefCell untuk mengubah isi, Option karena awalnya kosong (None)
-    // 4. Queue (heapless::spsc::Queue): kalau yang dikirim ISR adalah data, bukan sekadar sinyal
-    // Pasangan Ordering Release (penulis) dan Acquire (pembaca) menjamin data yang ditulis sebelum flag terlihat setelah flag dibaca
+    // 6. Semua pin GPIO BERBAGI satu sumber interrupt dan satu handler
+    // GPIO27, GPIO26, dan pin GPIO lainnya tidak punya ISR sendiri-sendiri, semuanya memanggil SATU fungsi yang sama (gpio_isr)
+    // Karena itu gpio_isr harus menanyakan "pin mana yang memicu?" lewat is_interrupt_set() pada tiap pin,
+    // dan membersihkan (clear_interrupt) tiap pin yang memicu
+    // Dua tombol ditekan hampir bersamaan: satu panggilan gpio_isr bisa mendapati KEDUANYA menyala, jadi tiap blok harus dicek
+    // Pin yang sudah listen tapi tidak pernah di-clear (misal blok TOMBOL2 lupa ditulis di gpio_isr)
+    // membuat ISR dipanggil terus tanpa henti, main beku, program terlihat hang
+    // Mendaftarkan handler GPIO kedua kali MENGGANTI handler lama, bukan menambah
+    // Peripheral yang berbeda (timer, UART) punya sumber dan handler masing-masing, jadi ISR bisa banyak selama sumbernya berbeda
 
-    // Interrupt dan core
-    // ISR jalan di core yang mendaftarkannya (core yang memanggil set_interrupt_handler dan listen)
-    // Pada kode ini pendaftaran dilakukan di main, jadi ISR jalan di core 0
-    // Kalau ingin ISR di core 1, lakukan pendaftaran dari dalam closure core 1
-    // Satu sumber interrupt dipakai satu handler, jadi jangan daftarkan hal yang sama dari dua core
+    // 7. Alur interrupt di esp-hal
+    // 1. Siapkan static pembawa data dan wadah objek hardware (TOMBOL, TOMBOL2, atomic) sebelum handler ditulis
+    // 2. Tulis fungsi handler dengan atribut #[handler] (lihat gpio_isr di atas main)
+    // 3. Daftarkan ke sistem: Io::new(peripherals.IO_MUX) lalu io.set_interrupt_handler(gpio_isr)
+    // 4. Buat hardware-nya (Input) lalu aktifkan sumbernya: tombol.listen(Event::FallingEdge)
+    // 5. Di dalam handler, WAJIB bersihkan penanda interrupt: tombol.clear_interrupt()
+    // Tanpa langkah 5 interrupt dianggap masih aktif, handler dipanggil berulang dan chip terlihat hang
+    // Aturan urutan: semua yang dibutuhkan ISR (handler terdaftar, objek hardware sudah ada di static)
+    // harus siap SEBELUM interrupt diaktifkan (listen). Itu sebabnya listen dan replace ditaruh dalam satu critical section
+    // Di versi esp-hal ini atribut #[handler] dan method listen berstatus unstable, butuh feature unstable di Cargo.toml
 
-    // Prioritas interrupt
-    // Tiap interrupt punya level prioritas, interrupt berprioritas tinggi bisa menyela ISR berprioritas rendah
-    // Di esp-hal prioritas bisa diatur lewat atribut handler (contoh: #[handler(priority = Priority::Priority1)])
-    // dan tipe Priority dari esp_hal::interrupt, nama persisnya bisa bergeser antar versi, cek docs versi esp-hal yang dipakai
-    // Pegangan: kerjaan yang timing-nya kritis berprioritas lebih tinggi, tapi tetap harus super singkat
-
-    // Debounce
-    // Tombol mekanis "bergetar" beberapa milidetik saat ditekan, satu tekanan bisa memicu banyak interrupt
-    // Solusi sederhana (dipakai di gpio_isr): catat waktu tekanan terakhir, abaikan kalau selisihnya < 50 ms
-    // Wrapping: gunakan wrapping_sub agar tetap benar saat counter waktu u32 overflow
-
-    // Bug umum
-    // 1. Lupa clear_interrupt: handler dipanggil terus, program seperti hang
-    // 2. ISR terlalu berat (flush OLED, log): main tertahan, interrupt lain terlewat
-    // 3. Variabel biasa (non-atomic) dibagi ISR dan main: data race, nilai bisa rusak atau tidak terlihat
-    // 4. Lupa debounce: satu tekanan terhitung banyak kali
-    // 5. Memakai pin tombol yang sama dengan fungsi lain (GPIO27 di sini bebas, sedangkan strapping pin berisiko)
-    // 6. Menyimpan objek yang dipakai ISR di static mut: gunakan Mutex<RefCell<Option<T>>>
-
-    // Wiring contoh: tombol antara GPIO27 dan GND, pull-up internal aktif (Pull::Up), jadi ditekan = LOW
-    // Daftarkan handler lebih dulu, baru aktifkan listen, supaya tidak ada interrupt yang tiba saat handler belum siap
-        // Io::new(peripherals.IO_MUX)
-    // Mengambil token IO_MUX (blok hardware pengelola pin) dan membungkusnya jadi struct Io
-    // Io adalah tempat mendaftarkan handler interrupt GPIO, karena semua pin GPIO berbagi satu sumber interrupt
-    // mut dibutuhkan karena set_interrupt_handler mengubah isi Io
-
+    // 8. Jenis event GPIO (kapan interrupt dipicu)
     //     pub enum Event {
-    //     RisingEdge,
-    //     FallingEdge,
-    //     AnyEdge,
-    //     LowLevel,
-    //     HighLevel,
-    // }
-    // Varian	Artinya	Kapan memicu
-    // RisingEdge	Tepi naik	Sekali, saat sinyal berubah LOW → HIGH
-    // FallingEdge	Tepi turun	Sekali, saat sinyal berubah HIGH → LOW
-    // AnyEdge	Tepi mana saja	Sekali tiap perubahan, naik maupun turun
-    // LowLevel	Level rendah	Terus-menerus selama sinyal berada di LOW
-    // HighLevel	Level tinggi	Terus-menerus selama sinyal berada di HIGH
+    //         RisingEdge,
+    //         FallingEdge,
+    //         AnyEdge,
+    //         LowLevel,
+    //         HighLevel,
+    //     }
+    // Varian        Artinya           Kapan memicu
+    // RisingEdge    Tepi naik         Sekali, saat sinyal berubah LOW -> HIGH
+    // FallingEdge   Tepi turun        Sekali, saat sinyal berubah HIGH -> LOW (cocok untuk tombol dengan pull-up, ditekan = LOW)
+    // AnyEdge       Tepi mana saja    Sekali tiap perubahan, naik maupun turun, dibedakan dengan membaca tombol.is_low() di handler
+    // LowLevel      Level rendah      Terus-menerus selama sinyal berada di LOW
+    // HighLevel     Level tinggi      Terus-menerus selama sinyal berada di HIGH
+    //
     // Edge vs level
     // Sinyal:  HIGH ─────┐         ┌───── HIGH
     //                    │         │
@@ -383,13 +589,97 @@ fn main() -> ! {
     //                    ↑         ↑
     //               FallingEdge  RisingEdge
     //                    └─ LowLevel aktif di sepanjang bagian bawah ini ─┘
-    
+    // Edge (tepi) memicu sekali per perubahan, aman dan yang hampir selalu dipakai
+    // Level memicu TERUS selama kondisinya bertahan. Kalau handler tidak berhenti listen, ISR dipanggil lagi begitu selesai,
+    // main tidak sempat jalan, program terlihat hang. Level hanya untuk kasus khusus (pin INT sensor yang tetap aktif sampai dibaca)
+    // Satu pin memakai satu event pada satu waktu, memanggil listen lagi menimpa pilihan sebelumnya
+
+    // 9. Aturan emas ISR (semua turunan dari "ISR mencuri waktu main", lihat poin 3)
+    // 1. SINGKAT. Set flag atau tambah counter lalu keluar
+    //    selama ISR jalan, main di core itu beku dan interrupt lain berprioritas sama atau lebih rendah menunggu
+    // 2. Jangan flush OLED (ratusan mikrodetik sampai puluhan milidetik lewat I2C), jangan info!/println, jangan delay
+    // 3. Jangan alokasi heap (Vec::push, Box::new, String), allocator bisa sedang dipakai main yang disela, bisa deadlock atau lambat
+    // 4. Wajib clear interrupt
+    // 5. Kerjaan berat dilempar ke main lewat flag: ISR cuma bilang "ada kejadian", main yang mengerjakan
+    // Pola ini disebut "deferred work": ISR menandai, main yang mengeksekusi
+
+    // 10. Berbagi data ISR dan main
+    // 1. AtomicBool / AtomicU32: untuk flag dan counter sederhana (TOMBOL_DITEKAN, JUMLAH_TEKAN)
+    //    fetch_add menambah counter dalam satu operasi tak terpotong, tidak bisa disela di tengah
+    //    swap(false) membaca sekaligus mereset flag dalam satu operasi, jadi tidak ada celah ISR menyelip lalu flag hilang
+    // 2. critical_section::with: menahan interrupt di core ini selama blok berjalan
+    //    kalau core lain juga mencoba masuk critical section, ia menunggu sampai blok ini selesai
+    //    core lain TIDAK berhenti total, hanya tertahan kalau ia ikut mencoba masuk critical section
+    //    Dipakai untuk objek yang diakses ISR dan main, seperti Input pada static TOMBOL
+    // 3. Mutex<RefCell<Option<T>>>: pola standar objek hardware yang dipakai ISR
+    //    Mutex untuk akses aman (butuh bukti cs dari critical_section), RefCell untuk mengubah isi, Option karena awalnya kosong (None)
+    // 4. Queue (heapless::spsc::Queue): kalau yang dikirim ISR adalah data, bukan sekadar sinyal
+    // Pasangan Ordering Release (penulis) dan Acquire (pembaca) menjamin data yang ditulis sebelum flag terlihat setelah flag dibaca
+    // Ordering::Relaxed cukup untuk counter murni yang tidak berkaitan dengan data lain
+    // Blok di dalam critical_section::with harus super pendek, selama blok berjalan interrupt di core itu tertahan (lihat poin 5)
+
+    // 11. Interrupt dan core
+    // ISR jalan di core yang mendaftarkannya (core yang memanggil set_interrupt_handler dan listen)
+    // Pada kode ini pendaftaran dilakukan di main, jadi ISR jalan di core 0
+    // Kalau ingin ISR di core 1, lakukan pendaftaran dari dalam closure core 1
+    // Aturan ini perlu dibuktikan sendiri: simpan Cpu::current() ke atomic di dalam ISR, lalu tampilkan di main
+    // Satu sumber interrupt dipakai satu handler, jadi jangan daftarkan hal yang sama dari dua core
+    // Efeknya ke pembagian kerja: ISR di core 0 hanya menyela main di core 0, closure core 1 tidak terganggu
+    // Tapi ISR (core 0) dan closure (core 1) yang berbagi data itu PARALEL sungguhan, jadi atomic tetap wajib
+
+    // 12. Prioritas interrupt
+    // Tiap interrupt punya level prioritas. Interrupt berprioritas lebih tinggi bisa menyela ISR berprioritas lebih rendah
+    // Interrupt dengan prioritas sama atau lebih rendah menunggu ISR yang sedang jalan selesai
+    // Di esp-hal prioritas ditentukan lewat atribut handler:
+    //   #[handler(priority = esp_hal::interrupt::Priority::Priority2)]
+    // Kalau tidak ditulis, prioritasnya Priority::min() (yang terendah)
+    // Artinya secara default semua handler sama-sama berprioritas rendah, jadi saling menunggu, bukan saling menyela
+    // Pegangan: kerjaan yang timing-nya kritis berprioritas lebih tinggi, tapi tetap harus super singkat
+
+    // 13. Debounce
+    // Tombol mekanis "bergetar" beberapa milidetik saat ditekan, satu tekanan bisa memicu banyak interrupt
+    // Solusi sederhana (dipakai di gpio_isr): catat waktu tekanan terakhir, abaikan kalau selisihnya < 50 ms
+    // Tiap tombol butuh penanda waktunya sendiri (TERAKHIR_MS, TERAKHIR_MS2), jangan dipakai bersama
+    // Wrapping: gunakan wrapping_sub agar tetap benar saat counter waktu u32 overflow
+
+    // 14. Bug umum
+    // 1. Lupa clear_interrupt (termasuk untuk TOMBOL2): handler dipanggil terus, program seperti hang
+    // 2. ISR terlalu berat (flush OLED, log): main tertahan, interrupt lain terlewat
+    // 3. Variabel biasa (non-atomic) dibagi ISR dan main: data race, nilai bisa rusak atau tidak terlihat
+    // 4. Lupa debounce: satu tekanan terhitung banyak kali
+    // 5. Memakai pin tombol yang sama dengan fungsi lain (GPIO27 dan GPIO26 di sini bebas, sedangkan strapping pin berisiko)
+    // 6. Menyimpan objek yang dipakai ISR di static mut: gunakan Mutex<RefCell<Option<T>>>
+    // 7. Dua tombol memakai satu static: replace() kedua menimpa dan membuang tombol pertama. Satu objek hardware = satu static
+    // 8. Menganggap ISR dan main jalan paralel: ISR yang lama membuat main beku, bukan berjalan berdampingan
+    // 9. Menganggap interrupt dihitung: kejadian yang datang saat masih pending bisa menyatu jadi satu
+    // 10. critical_section terlalu panjang: interrupt tertahan lama, tekanan tombol bisa terlewat
+
+    // 15. Penjelasan gpio_isr (fungsi di atas main)
+    // critical_section::with(|cs| { ... })
+    //   ISR sendiri masuk critical section supaya akses ke TOMBOL dan TOMBOL2 aman dari core lain dan dari main
+    // slot = TOMBOL.borrow_ref_mut(cs)           -> meminjam isi static TOMBOL
+    // slot.as_mut()                              -> Option<&mut Input>, None kalau belum diisi main
+    // tombol.is_interrupt_set()                  -> apakah pin INI yang memicu? (gpio_isr dipanggil untuk semua pin GPIO)
+    // debounce dengan Instant dan wrapping_sub   -> abaikan getaran tombol < 50 ms
+    // JUMLAH_TEKAN.fetch_add / TOMBOL_DITEKAN.store -> hasilnya dititipkan lewat atomic untuk dibaca main
+    // tombol.clear_interrupt()                   -> WAJIB, untuk tiap pin yang memicu
+    // Blok yang sama diulang untuk TOMBOL2 (static, counter, dan penanda waktu sendiri)
+
+    // 16. Penjelasan kode setup di main
+    // Wiring contoh: tombol antara GPIO27 dan GND, pull-up internal aktif (Pull::Up), jadi ditekan = LOW
+    // Daftarkan handler lebih dulu, baru aktifkan listen, supaya tidak ada interrupt yang tiba saat handler belum siap
+
+    // Io::new(peripherals.IO_MUX)
+    // Mengambil token IO_MUX (blok hardware pengelola pin) dan membungkusnya jadi struct Io
+    // Io adalah tempat mendaftarkan handler interrupt GPIO, karena semua pin GPIO berbagi satu sumber interrupt
+    // mut dibutuhkan karena set_interrupt_handler mengubah isi Io
     let mut io = Io::new(peripherals.IO_MUX);
 
     // io.set_interrupt_handler(gpio_isr)
-    // Mendaftarkan gpio_isr sebagai fungsi yang dipanggil otomatis tiap ada interrupt GPIO
+    // Mendaftarkan gpio_isr sebagai fungsi yang dipanggil otomatis tiap ada interrupt GPIO (dari pin MANA PUN yang listen)
     // Ini baru pendaftaran, interrupt belum aktif sampai listen() dipanggil di bawah
     // Memanggil ini dua kali akan MENGGANTI handler lama, jadi cukup sekali untuk semua pin GPIO
+    // Pendaftaran dilakukan di main (core 0), jadi ISR akan jalan di core 0
     io.set_interrupt_handler(gpio_isr);
 
     // Input::new(peripherals.GPIO27, ...)
@@ -405,9 +695,12 @@ fn main() -> ! {
         InputConfig::default().with_pull(Pull::Up),
     );
 
+    // Tombol kedua di GPIO26, konfigurasi sama. Objek hardware-nya terpisah dan nanti punya static sendiri (TOMBOL2)
+    // Keduanya tetap dilayani oleh SATU handler yang sama (gpio_isr), lihat poin 6
     let mut tombol2 = Input::new(peripherals.GPIO26, InputConfig::default().with_pull(Pull::Up));
+
     // critical_section::with(|cs| { ... })
-    // Menjalankan blok di dalamnya dengan interrupt dimatikan sementara (dan core lain dikunci)
+    // Menjalankan blok di dalamnya dengan interrupt di core ini ditahan sementara (core lain menunggu kalau ikut masuk critical section)
     // cs adalah bukti bahwa kita sedang di dalam critical section, dan dibutuhkan untuk mengakses Mutex (TOMBOL)
     // Dipakai supaya listen dan replace terjadi sebagai satu kesatuan, ISR tidak bisa menyela di antaranya
     critical_section::with(|cs| {
@@ -425,16 +718,22 @@ fn main() -> ! {
         TOMBOL.borrow_ref_mut(cs).replace(tombol);
     });
 
+    // tegangan_32: GPIO32 dijadikan output dan di-set HIGH (3.3V tetap)
+    // Arus pin ESP32 kecil, hanya untuk beban ringan, jangan untuk motor atau relay
     let mut tegangan_32 = Output::new(peripherals.GPIO32, Level::Low, OutputConfig::default());
 
     tegangan_32.set_high();
 
+    // Blok kedua untuk tombol2, wadahnya static TOMBOL2 (BUKAN TOMBOL)
+    // Kalau memakai TOMBOL lagi, replace() menimpa tombol pertama dan membuangnya (lihat bug umum nomor 7)
+    // Idealnya digabung ke blok critical_section pertama, supaya kedua tombol baru "hidup" setelah keduanya ada di static
     critical_section::with(|cs|{
         tombol2.listen(Event::FallingEdge);
         TOMBOL2.borrow_ref_mut(cs).replace(tombol2)
     });
 
-
+  
+    
     // Ini akan berjalan di core 0 (default)
    // Ini akan berjalan di core 0 (default)
     loop {

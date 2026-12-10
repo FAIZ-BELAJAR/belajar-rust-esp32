@@ -2,7 +2,7 @@
 #![no_main]
 
 use esp_backtrace as _;
-use esp_hal::{self as eh, delay, gpio::Flex, system::{CpuControl, Stack}, time::Duration};
+use esp_hal::{self as eh, delay, gpio::Flex, rtc_cntl::sleep::TimerWakeupSource, system::{CpuControl, Stack}, time::Duration};
 use eh::{
     clock::CpuClock,
     delay::Delay,
@@ -10,6 +10,7 @@ use eh::{
     i2c::master::I2c, // Tambahan driver I2C esp-hal
     main,
 };
+
 
 
 use core::{fmt::Write, ptr::addr_of_mut, sync::atomic::{AtomicU8, AtomicU32, Ordering}};
@@ -51,6 +52,7 @@ static TOMBOL_DITEKAN: AtomicBool = AtomicBool::new(false);
 static JUMLAH_TEKAN: AtomicU32 = AtomicU32::new(0);
 static TERAKHIR_MS: AtomicU32 = AtomicU32::new(0); // untuk debounce
 
+static TOMBOL_DITEKAN2: AtomicBool = AtomicBool::new(false);
 static JUMLAH_TEKAN2: AtomicU32 = AtomicU32::new(0);
 static TERAKHIR_MS2: AtomicU32 = AtomicU32::new(0);
 
@@ -69,7 +71,7 @@ fn gpio_isr() {
             if tombol.is_interrupt_set() {
                 // debounce sederhana: abaikan kalau < 50 ms dari tekanan sebelumnya
                 let sekarang = Instant::now().duration_since_epoch().as_millis() as u32;
-                if sekarang.wrapping_sub(TERAKHIR_MS.load(Ordering::Relaxed)) > 50 {
+                if sekarang.wrapping_sub(TERAKHIR_MS.load(Ordering::Relaxed)) > 100 {
                     TERAKHIR_MS.store(sekarang, Ordering::Relaxed);
                     JUMLAH_TEKAN.fetch_add(1, Ordering::Relaxed);
                     TOMBOL_DITEKAN.store(true, Ordering::Release);
@@ -82,9 +84,10 @@ fn gpio_isr() {
         if let Some(tombol2) = slot2.as_mut() {
             if tombol2.is_interrupt_set() {
                 let sekarang = Instant::now().duration_since_epoch().as_millis() as u32;
-                if sekarang.wrapping_sub(TERAKHIR_MS2.load(Ordering::Relaxed)) > 50 {
+                if sekarang.wrapping_sub(TERAKHIR_MS2.load(Ordering::Relaxed)) > 100 {
                     TERAKHIR_MS2.store(sekarang, Ordering::Relaxed);
                     JUMLAH_TEKAN2.fetch_add(1, Ordering::Relaxed);
+                    TOMBOL_DITEKAN2.store(true, Ordering::Relaxed);
                 }
                 tombol2.clear_interrupt(); // WAJIB juga untuk tombol kedua
             }
@@ -473,10 +476,11 @@ fn main() -> ! {
 
     // Ini akan berjalan di core 1
 
+    let mut su1 = Output::new(peripherals.GPIO25, Level::High, OutputConfig::default());
+    su1.set_high();
     let _guard = cpu_control
     .start_app_core(unsafe {&mut *addr_of_mut!(APP_CORE_STACK)}, move || {
         let delay = Delay::new();
-        let pin_sensor = Flex::new(peripherals.GPIO25);
 
         delay.delay(Duration::from_millis(5000));
 
@@ -692,12 +696,12 @@ fn main() -> ! {
         // Mengaktifkan resistor pull-up internal: saat tombol dilepas pin ditarik ke HIGH (3.3V)
         // Saat tombol ditekan, pin tersambung ke GND jadi LOW
         // Tanpa ini pin mengambang (floating) dan membaca nilai acak, jadi tombol tidak butuh resistor eksternal
-        InputConfig::default().with_pull(Pull::Up),
+        InputConfig::default().with_pull(Pull::Down),
     );
 
     // Tombol kedua di GPIO26, konfigurasi sama. Objek hardware-nya terpisah dan nanti punya static sendiri (TOMBOL2)
     // Keduanya tetap dilayani oleh SATU handler yang sama (gpio_isr), lihat poin 6
-    let mut tombol2 = Input::new(peripherals.GPIO26, InputConfig::default().with_pull(Pull::Up));
+    let mut tombol2 = Input::new(peripherals.GPIO26, InputConfig::default().with_pull(Pull::Down));
 
     // critical_section::with(|cs| { ... })
     // Menjalankan blok di dalamnya dengan interrupt di core ini ditahan sementara (core lain menunggu kalau ikut masuk critical section)
@@ -706,7 +710,7 @@ fn main() -> ! {
     critical_section::with(|cs| {
         // tombol.listen(Event::FallingEdge)
         // Mengaktifkan interrupt untuk pin ini, mulai saat ini sinyal turun (HIGH -> LOW) memicu gpio_isr
-        // FallingEdge = tepat saat tombol ditekan (karena pull-up), hanya sekali per tekanan
+        // RisingEdge = tepat saat tombol ditekan (karena pull-up), hanya sekali per tekanan
         // Sengaja dipanggil di dalam critical section agar ISR baru bisa jalan setelah tombol sudah ada di static
         tombol.listen(Event::FallingEdge);
 
@@ -732,6 +736,42 @@ fn main() -> ! {
         TOMBOL2.borrow_ref_mut(cs).replace(tombol2)
     });
 
+    // Sleep
+    // Sleep adalah mode hemat daya: chip mematikan sebagian bagiannya (CPU, RAM, peripheral) sampai ada alasan untuk bangun
+    // Beda dari Delay: Delay menunggu sambil CPU tetap aktif penuh, sleep benar-benar menghentikan CPU
+    // Dikontrol lewat struct Rtc di esp_hal::rtc_cntl, dibuat dari peripherals.LPWR
+    // Berstatus unstable, butuh feature unstable di esp-hal
+    //
+    // Mode
+    // light sleep -> CPU berhenti, RAM dan variabel tetap, program lanjut dari baris setelah sleep_light()
+    // deep sleep  -> CPU, sebagian besar RAM, dan peripheral digital mati, setelah bangun chip reset dan main mulai dari awal
+    //
+    // Method
+    // rtc.sleep_light(&[&sumber, ...]) -> tidur ringan, kembali setelah bangun
+    // rtc.sleep_deep(&[&sumber, ...])  -> tidur dalam, tidak pernah kembali (tipenya !)
+    //
+    // Sumber bangun (wake source)
+    // TimerWakeupSource::new(Duration)           -> bangun setelah waktu habis (core::time::Duration), jamnya RC kasar
+    // Ext0WakeupSource::new(pin, level)          -> bangun dari satu pin RTC
+    // Ext1WakeupSource::new(&mut [pin, ...], level) -> bangun dari beberapa pin RTC, satu level untuk semua
+    // GpioWakeupSource, Uart0WakeupSource, Uart1WakeupSource -> khusus light sleep
+    // Beberapa sumber boleh digabung, chip bangun begitu salah satunya terpenuhi
+    //
+    // Sifat
+    // 1. Deep sleep = reset: variabel, heap, interrupt, dan konfigurasi peripheral hilang, semua diinisialisasi ulang di main
+    // 2. Yang bertahan hanya RTC memory (#[esp_hal::ram(unstable(rtc_fast, persistent))]) dan timer RTC
+    // 3. Interrupt GPIO biasa tidak bisa membangunkan deep sleep, pakai Ext0/Ext1 (pinnya harus pin RTC, contoh GPIO27 dan GPIO26)
+    // 4. wakeup_cause() memberi tahu sumber yang membangunkan, hanya bermakna setelah deep sleep
+    // 5. Wajib ada minimal satu sumber bangun, kalau tidak chip bisa tidur selamanya
+    //
+    // Sebelum tidur
+    // 1. delay_millis(100) supaya log serial tidak terpotong
+    // 2. matikan beban yang menarik arus (OLED, pin output)
+    // 3. pastikan pin pembangun tidak sedang aktif (tombol yang masih ditekan bikin chip langsung bangun lagi)
+    //
+    // Catatan versi: esp-hal 1.2 ke atas memakai struct LowPower tanpa daftar sumber bangun, cek docs versi yang dipakai
+    let mut rtc = esp_hal::rtc_cntl::Rtc::new(peripherals.LPWR);
+
   
     
     // Ini akan berjalan di core 0 (default)
@@ -748,6 +788,7 @@ fn main() -> ! {
 
         // Hitung tekanan tombol dari ISR (tanda * muncul di frame setelah tombol baru ditekan)
         let baru_ditekan = TOMBOL_DITEKAN.swap(false, Ordering::Acquire);
+        let baru_ditekan2: bool = TOMBOL_DITEKAN2.swap(false, Ordering::Acquire);
         let mut buff_tekan: heapless::String<24> = heapless::String::new();
         let _ = write!(
             buff_tekan,
@@ -759,7 +800,7 @@ fn main() -> ! {
         let mut buff_tekan2: heapless::String<24> = heapless::String::new();
         let _ = write!(buff_tekan2, 
             "Tekan2: {} {}", JUMLAH_TEKAN2.load(Ordering::Relaxed), 
-            if baru_ditekan { " *" } else { "" });
+            if baru_ditekan2 { " *" } else { "" });
     
 
         layar.clear_buffer();
@@ -780,5 +821,6 @@ fn main() -> ! {
                 pins[4].set_low();
             }
         }
+
     }
 }

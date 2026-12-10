@@ -21,6 +21,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b7e4c2464d97fe331d41de9d5db0def0a96f4d823b8b32a2efd503578988973"
 
 [[package]]
+name = "belajar-esp-hal"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embedded-dht-rs",
+ "embedded-graphics",
+ "embedded-io 0.7.1",
+ "esp-alloc",
+ "esp-backtrace",
+ "esp-bootloader-esp-idf",
+ "esp-hal",
+ "esp-println",
+ "esp-radio",
+ "esp-rtos",
+ "heapless 0.9.3",
+ "log",
+ "smoltcp",
+ "ssd1306",
+]
+
+[[package]]
 name = "bitfield"
 version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1486,27 +1507,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "sistem-kamar"
-version = "0.1.0"
-dependencies = [
- "critical-section",
- "embedded-dht-rs",
- "embedded-graphics",
- "embedded-io 0.7.1",
- "esp-alloc",
- "esp-backtrace",
- "esp-bootloader-esp-idf",
- "esp-hal",
- "esp-println",
- "esp-radio",
- "esp-rtos",
- "heapless 0.9.3",
- "log",
- "smoltcp",
- "ssd1306",
 ]
 
 [[package]]
